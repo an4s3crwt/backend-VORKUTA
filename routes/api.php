@@ -99,7 +99,37 @@ Route::prefix('hexdb')->group(function () {
             return ['error' => 'Airport not found'];
         });
     });
-});
+
+    // 4. Imagen del avión (proxy para evitar CORS) con caché de 7 días
+    Route::get('/image/{hex}', function ($hex) {
+        $hex = strtolower(trim($hex));
+
+        $imageData = Cache::remember("aircraft_img_{$hex}", 60 * 60 * 24 * 7, function () use ($hex) {
+            try {
+                $response = Http::timeout(5)->get("https://hexdb.io/hex-image-thumb", [
+                    'hex' => $hex
+                ]);
+
+                if ($response->successful() && str_starts_with($response->header('Content-Type', ''), 'image/')) {
+                    return [
+                        'body' => base64_encode($response->body()),
+                        'type' => $response->header('Content-Type'),
+                    ];
+                }
+            } catch (\Throwable $e) {}
+
+            return null;
+        });
+
+        if (!$imageData) {
+            return response('', 404);
+        }
+
+        return response(base64_decode($imageData['body']), 200)
+            ->header('Content-Type', $imageData['type'])
+            ->header('Access-Control-Allow-Origin', '*')
+            ->header('Cache-Control', 'public, max-age=604800');
+    });
     // =========================================================================
     // 2. RUTAS PROTEGIDAS (USUARIO LOGUEADO)
     // =========================================================================
@@ -155,4 +185,5 @@ Route::prefix('hexdb')->group(function () {
         Route::get('/admin/system/memory-usage', [SystemMetricsController::class, 'memoryUsage']);
         Route::post('/admin/system/{action}', [AdminDashboardController::class, 'runSystemAction']);
     });
+});
 });

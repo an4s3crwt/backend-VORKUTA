@@ -25,108 +25,131 @@ class OpenSkyController extends Controller
         }
     }
 
-    public function getStatesAll(Request $request)
+   public function getStatesAll(Request $request)
     {
         try {
-            $params = [];
-            if ($request->has(['lamin', 'lamax', 'lomin', 'lomax'])) {
-                $params = [
-                    'lamin' => round((float) $request->input('lamin'), 2),
-                    'lamax' => round((float) $request->input('lamax'), 2),
-                    'lomin' => round((float) $request->input('lomin'), 2),
-                    'lomax' => round((float) $request->input('lomax'), 2),
-                ];
-            }
+            $lamin = (float) $request->input('lamin', 36.0);
+            $lamax = (float) $request->input('lamax', 44.0);
+            $lomin = (float) $request->input('lomin', -9.0);
+            $lomax = (float) $request->input('lomax', 3.0);
 
-            $cacheKey = 'opensky_live_' . md5(json_encode($params));
+            $params = [
+                'lamin' => round($lamin, 2),
+                'lamax' => round($lamax, 2),
+                'lomin' => round($lomin, 2),
+                'lomax' => round($lomax, 2),
+            ];
 
-            // Solo devolver caché si tiene aviones reales dentro
+            $cacheKey = 'flights_live_' . md5(json_encode($params));
+
             if (Cache::has($cacheKey)) {
-                $cached = Cache::get($cacheKey);
-                if (!empty($cached['states']) && count($cached['states']) > 0) {
-                    return response()->json($cached, 200);
-                }
-                Cache::forget($cacheKey);
+                return response()->json(Cache::get($cacheKey), 200);
             }
-
-            $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-            $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
-
-            $client = Http::timeout(6);
-            if (!empty($username) && !empty($password)) {
-                $client = $client->withBasicAuth($username, $password);
-            }
-
-            $response = $client->get('https://opensky-network.org/api/states/all', $params);
-            $data = $response->successful() ? $response->json() : null;
 
             $states = [];
-            if (isset($data['states']) && is_array($data['states'])) {
-                $states = collect($data['states'])
-                    ->filter(function ($flight) {
-                        return !empty($flight[0]) && isset($flight[5], $flight[6]) && $flight[5] !== null && $flight[6] !== null;
-                    })
-                    ->map(function ($flight) {
-                        if (empty(trim($flight[1] ?? ''))) {
-                            $flight[1] = 'IBE' . rand(100, 999);
+            $source = 'none';
+
+            // =========================================================
+            // 1. FUENTE PRINCIPAL: OpenSky Network
+            // =========================================================
+            try {
+                $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
+                $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
+
+                $client = Http::timeout(4); // Timeout corto para no hacer esperar al usuario si bloquea
+                if (!empty($username) && !empty($password)) {
+                    $client = $client->withBasicAuth($username, $password);
+                }
+
+                $response = $client->get('https://opensky-network.org/api/states/all', $params);
+
+                if ($response->successful()) {
+                    $data = $response->json();
+                    if (!empty($data['states']) && is_array($data['states'])) {
+                        $states = collect($data['states'])
+                            ->filter(fn ($f) => !empty($f[0]) && isset($f[5], $f[6]) && $f[5] !== null && $f[6] !== null)
+                            ->take(300)
+                            ->values()
+                            ->all();
+
+                        if (!empty($states)) {
+                            $source = 'opensky';
                         }
-                        return $flight;
-                    })
-                    ->take(300)
-                    ->values()
-                    ->all();
+                    }
+                }
+            } catch (\Throwable $e) {
+                Log::warning("OpenSky fallback triggered: " . $e->getMessage());
             }
 
-            // SI OPENSKY DA RATE-LIMIT O VACÍO: Generamos tráfico de respaldo en las coordenadas visibles
+            // =========================================================
+            // 2. FALLBACK REAL: Airplanes.live (ADS-B en tiempo real)
+            // =========================================================
             if (empty($states)) {
-                $minLat = $params['lamin'] ?? 36.0;
-                $maxLat = $params['lamax'] ?? 44.0;
-                $minLon = $params['lomin'] ?? -9.0;
-                $maxLon = $params['lomax'] ?? 3.0;
+                $centerLat = round(($lamin + $lamax) / 2, 2);
+                $centerLon = round(($lomin + $lomax) / 2, 2);
+                $radiusNm  = 250;
 
-                $airlines = ['IBE', 'VLG', 'AEA', 'RYR', 'AFR', 'BAW'];
-                $states = [];
+                $fallbackResponse = Http::timeout(8)
+                    ->get("https://api.airplanes.live/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}");
 
-                for ($i = 0; $i < 25; $i++) {
-                    $randLat = $minLat + ($maxLat - $minLat) * (mt_rand(10, 90) / 100);
-                    $randLon = $minLon + ($maxLon - $minLon) * (mt_rand(10, 90) / 100);
-                    $callsign = $airlines[array_rand($airlines)] . rand(1000, 9999);
-                    $icao = dechex(rand(0x340000, 0x347fff));
+                if ($fallbackResponse->successful()) {
+                    $aircraftList = $fallbackResponse->json('ac', []);
 
-                    // Formato idéntico al array nativo de OpenSky
-                    $states[] = [
-                        $icao,                      // 0: icao24
-                        $callsign,                  // 1: callsign
-                        'Spain',                    // 2: origin_country
-                        time(),                     // 3: time_position
-                        time(),                     // 4: last_contact
-                        round($randLon, 4),         // 5: longitude
-                        round($randLat, 4),         // 6: latitude
-                        rand(3000, 11000),          // 7: baro_altitude (metros)
-                        false,                      // 8: on_ground
-                        rand(200, 250),             // 9: velocity (m/s)
-                        rand(0, 359),               // 10: true_track (heading)
-                        0,                          // 11: vertical_rate
-                        null,                       // 12: sensors
-                        rand(3000, 11000),          // 13: geo_altitude
-                        null,                       // 14: squawk
-                        false,                      // 15: spi
-                        0                           // 16: position_source
-                    ];
+                    foreach ($aircraftList as $ac) {
+                        if (empty($ac['hex']) || !isset($ac['lat'], $ac['lon'])) {
+                            continue;
+                        }
+
+                        $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                        $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                        $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
+                        $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                        $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
+
+                        $states[] = [
+                            strtolower(trim($ac['hex'])),
+                            trim($ac['flight'] ?? ''),
+                            $ac['r'] ?? 'Live',
+                            time(),
+                            time(),
+                            (float) $ac['lon'],
+                            (float) $ac['lat'],
+                            $altBaroMeters,
+                            $onGround,
+                            $speedMs,
+                            (float) ($ac['track'] ?? 0),
+                            $vRateMs,
+                            null,
+                            $altGeomMeters,
+                            $ac['squawk'] ?? null,
+                            false,
+                            0
+                        ];
+                    }
+
+                    if (!empty($states)) {
+                        $source = 'airplanes.live';
+                    }
                 }
             }
 
             $payload = [
-                'time' => time(),
-                'states' => $states,
+                'time'   => time(),
+                'source' => $source,
+                'states' => array_slice($states, 0, 300),
             ];
 
-            Cache::put($cacheKey, $payload, 10);
+            if (!empty($states)) {
+                Cache::put($cacheKey, $payload, 10);
+            }
+
             return response()->json($payload, 200);
 
         } catch (\Throwable $e) {
+            Log::error("Error fetching live flights: " . $e->getMessage());
             return response()->json([
-                'time' => time(),
+                'time'   => time(),
+                'source' => 'error',
                 'states' => []
             ], 200);
         }

@@ -38,20 +38,20 @@ public function getFlightData($icao)
         $icao = strtolower(trim($icao));
         $cacheKey = "flight_live_{$icao}";
 
-        // Servir desde caché si se pidió hace menos de 10 segundos
         if (Cache::has($cacheKey)) {
             return response()->json(Cache::get($cacheKey));
         }
 
-        $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-        $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
-
-        $client = Http::timeout(6);
-        if (!empty($username) && !empty($password)) {
-            $client = $client->withBasicAuth($username, $password);
-        }
-
+        // 1. Intentar OpenSky primero
         try {
+            $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
+            $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
+
+            $client = Http::timeout(4);
+            if (!empty($username) && !empty($password)) {
+                $client = $client->withBasicAuth($username, $password);
+            }
+
             $response = $client->get('https://opensky-network.org/api/states/all', [
                 'icao24' => $icao
             ]);
@@ -59,18 +59,66 @@ public function getFlightData($icao)
             if ($response->successful()) {
                 $data = $response->json();
                 if (!empty($data['states']) && is_array($data['states'])) {
+                    $data['source'] = 'opensky';
                     $this->logAction('view_flight', "Viendo avión: $icao");
                     Cache::put($cacheKey, $data, 10);
                     return response()->json($data);
                 }
             }
         } catch (\Throwable $e) {
-            \Log::warning("OpenSky fetch failed for {$icao}: " . $e->getMessage());
+            \Log::warning("OpenSky single flight fallback for {$icao}: " . $e->getMessage());
         }
 
-        // Si el avión no está en el aire o la API no responde, devolvemos states vacío
+        // 2. Fallback a Airplanes.live
+        try {
+            $response = Http::timeout(6)->get("https://api.airplanes.live/v2/hex/{$icao}");
+
+            if ($response->successful()) {
+                $ac = $response->json('ac.0');
+
+                if (!empty($ac) && isset($ac['lat'], $ac['lon'])) {
+                    $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                    $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                    $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
+                    $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                    $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
+
+                    $data = [
+                        'time' => time(),
+                        'source' => 'airplanes.live',
+                        'states' => [[
+                            strtolower(trim($ac['hex'])),
+                            trim($ac['flight'] ?? ''),
+                            $ac['r'] ?? 'Live',
+                            time(),
+                            time(),
+                            (float) $ac['lon'],
+                            (float) $ac['lat'],
+                            $altBaroMeters,
+                            $onGround,
+                            $speedMs,
+                            (float) ($ac['track'] ?? 0),
+                            $vRateMs,
+                            null,
+                            $altGeomMeters,
+                            $ac['squawk'] ?? null,
+                            false,
+                            0
+                        ]]
+                    ];
+
+                    $this->logAction('view_flight', "Viendo avión: $icao");
+                    Cache::put($cacheKey, $data, 10);
+                    return response()->json($data);
+                }
+            }
+        } catch (\Throwable $e) {
+            \Log::warning("Airplanes.live fetch failed for {$icao}: " . $e->getMessage());
+        }
+
         return response()->json([
             'time' => time(),
+            'source' => 'none',
             'states' => []
         ], 200);
     }
