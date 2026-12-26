@@ -16,7 +16,7 @@ class FlightController extends Controller
     private function logAction($action, $details)
     {
         try {
-            $userId = auth()->id(); 
+            $userId = auth()->id();
             if ($userId) {
                 DB::table('logs')->insert([
                     'user_id'    => $userId,
@@ -27,13 +27,13 @@ class FlightController extends Controller
                     'created_at' => now(),
                 ]);
             }
-        } catch (\Exception $e) {}
+        } catch (\Throwable $e) {}
     }
 
     // =========================================================================
-    // 1. GET FLIGHT DATA 
+    // 1. GET FLIGHT DATA (ADS-B MULTI-PROVEEDOR)
     // =========================================================================
-public function getFlightData($icao)
+    public function getFlightData($icao)
     {
         $icao = strtolower(trim($icao));
         $cacheKey = "flight_live_{$icao}";
@@ -42,84 +42,71 @@ public function getFlightData($icao)
             return response()->json(Cache::get($cacheKey));
         }
 
-        // 1. Intentar OpenSky primero
-        try {
-            $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-            $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
+        $debug = [];
+        $providers = [
+            'adsb.lol'       => "https://api.adsb.lol/v2/hex/{$icao}",
+            'airplanes.live' => "https://api.airplanes.live/v2/hex/{$icao}",
+            'adsb.fi'        => "https://opendata.adsb.fi/api/v2/icao/{$icao}",
+        ];
 
-            $client = Http::timeout(4);
-            if (!empty($username) && !empty($password)) {
-                $client = $client->withBasicAuth($username, $password);
-            }
+        foreach ($providers as $name => $url) {
+            try {
+                $response = Http::withHeaders([
+                    'User-Agent' => 'VorkutaFlightRadar/1.0',
+                    'Accept'     => 'application/json',
+                ])->timeout(5)->get($url);
 
-            $response = $client->get('https://opensky-network.org/api/states/all', [
-                'icao24' => $icao
-            ]);
+                $debug[$name] = $response->status();
 
-            if ($response->successful()) {
-                $data = $response->json();
-                if (!empty($data['states']) && is_array($data['states'])) {
-                    $data['source'] = 'opensky';
-                    $this->logAction('view_flight', "Viendo avión: $icao");
-                    Cache::put($cacheKey, $data, 10);
-                    return response()->json($data);
+                if ($response->successful()) {
+                    $ac = $response->json('ac.0') ?? $response->json('aircraft.0');
+
+                    if (!empty($ac) && isset($ac['lat'], $ac['lon'])) {
+                        $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                        $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                        $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
+                        $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                        $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
+
+                        $data = [
+                            'time'   => time(),
+                            'source' => $name,
+                            'states' => [[
+                                strtolower(trim($ac['hex'])),
+                                trim($ac['flight'] ?? ''),
+                                $ac['r'] ?? 'Live',
+                                time(),
+                                time(),
+                                (float) $ac['lon'],
+                                (float) $ac['lat'],
+                                $altBaroMeters,
+                                $onGround,
+                                $speedMs,
+                                (float) ($ac['track'] ?? 0),
+                                $vRateMs,
+                                null,
+                                $altGeomMeters,
+                                $ac['squawk'] ?? null,
+                                false,
+                                0
+                            ]]
+                        ];
+
+                        $this->logAction('view_flight', "Viendo avión: $icao");
+                        Cache::put($cacheKey, $data, 10);
+                        return response()->json($data);
+                    }
                 }
+            } catch (\Throwable $e) {
+                $debug[$name] = $e->getMessage();
             }
-        } catch (\Throwable $e) {
-            \Log::warning("OpenSky single flight fallback for {$icao}: " . $e->getMessage());
-        }
-
-        // 2. Fallback a Airplanes.live
-        try {
-            $response = Http::timeout(6)->get("https://api.airplanes.live/v2/hex/{$icao}");
-
-            if ($response->successful()) {
-                $ac = $response->json('ac.0');
-
-                if (!empty($ac) && isset($ac['lat'], $ac['lon'])) {
-                    $onGround = ($ac['alt_baro'] ?? '') === 'ground';
-                    $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
-                    $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
-                    $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
-                    $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
-
-                    $data = [
-                        'time' => time(),
-                        'source' => 'airplanes.live',
-                        'states' => [[
-                            strtolower(trim($ac['hex'])),
-                            trim($ac['flight'] ?? ''),
-                            $ac['r'] ?? 'Live',
-                            time(),
-                            time(),
-                            (float) $ac['lon'],
-                            (float) $ac['lat'],
-                            $altBaroMeters,
-                            $onGround,
-                            $speedMs,
-                            (float) ($ac['track'] ?? 0),
-                            $vRateMs,
-                            null,
-                            $altGeomMeters,
-                            $ac['squawk'] ?? null,
-                            false,
-                            0
-                        ]]
-                    ];
-
-                    $this->logAction('view_flight', "Viendo avión: $icao");
-                    Cache::put($cacheKey, $data, 10);
-                    return response()->json($data);
-                }
-            }
-        } catch (\Throwable $e) {
-            \Log::warning("Airplanes.live fetch failed for {$icao}: " . $e->getMessage());
         }
 
         return response()->json([
-            'time' => time(),
+            'time'   => time(),
             'source' => 'none',
-            'states' => []
+            'states' => [],
+            'debug'  => $debug,
         ], 200);
     }
 
@@ -158,7 +145,8 @@ public function getFlightData($icao)
     // =========================================================================
     // OTRAS FUNCIONES
     // =========================================================================
-    public function getAllFlights() {
+    public function getAllFlights()
+    {
         $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
         $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
 
@@ -171,9 +159,10 @@ public function getFlightData($icao)
         $this->logAction('map_load', "Carga inicial mapa");
         return response()->json($r->json() ?? ['states' => []]);
     }
-    
-    public function getFlightsByArea(Request $r) {
-        $r->validate(['lamin'=>'required','lomin'=>'required','lamax'=>'required','lomax'=>'required']);
+
+    public function getFlightsByArea(Request $r)
+    {
+        $r->validate(['lamin' => 'required', 'lomin' => 'required', 'lamax' => 'required', 'lomax' => 'required']);
 
         $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
         $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
@@ -188,7 +177,8 @@ public function getFlightData($icao)
         return response()->json($resp->json() ?? ['states' => []]);
     }
 
-    public function getNearbyFlights(Request $r) {
-        return response()->json(['msg'=>'ok']); 
+    public function getNearbyFlights(Request $r)
+    {
+        return response()->json(['msg' => 'ok']);
     }
 }
