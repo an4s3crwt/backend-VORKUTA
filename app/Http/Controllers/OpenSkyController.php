@@ -35,9 +35,17 @@ class OpenSkyController extends Controller
 
             $centerLat = round(($lamin + $lamax) / 2, 2);
             $centerLon = round(($lomin + $lomax) / 2, 2);
-            $radiusNm  = 250;
 
-            $cacheKey = "flights_live_{$centerLat}_{$centerLon}";
+            // 1. Radio dinámico según el zoom del mapa (1 grado ≈ 60 millas náuticas)
+            $latDiffNm = abs($lamax - $lamin) * 60;
+            $lonDiffNm = abs($lomax - $lomin) * 60 * cos(deg2rad($centerLat));
+            $halfDiagonalNm = sqrt(pow($latDiffNm / 2, 2) + pow($lonDiffNm / 2, 2));
+
+            // Mínimo 20 NM, máximo 250 NM (límite de la API)
+            $radiusNm = (int) max(20, min(250, ceil($halfDiagonalNm)));
+
+            // Clave de caché que incluye el radio para no mezclar niveles de zoom
+            $cacheKey = "flights_live_{$centerLat}_{$centerLon}_{$radiusNm}";
 
             if (Cache::has($cacheKey)) {
                 return response()->json(Cache::get($cacheKey), 200);
@@ -47,7 +55,6 @@ class OpenSkyController extends Controller
             $source = 'none';
             $debug  = [];
 
-            // Proveedores ADS-B reales (mismo formato JSON)
             $providers = [
                 'adsb.lol'       => "https://api.adsb.lol/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}",
                 'airplanes.live' => "https://api.airplanes.live/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}",
@@ -71,6 +78,14 @@ class OpenSkyController extends Controller
                                 continue;
                             }
 
+                            $lat = (float) $ac['lat'];
+                            $lon = (float) $ac['lon'];
+
+                            // 2. Filtro estricto: solo aviones dentro del bounding box visible
+                            if ($lat < $lamin || $lat > $lamax || $lon < $lomin || $lon > $lomax) {
+                                continue;
+                            }
+
                             $onGround = ($ac['alt_baro'] ?? '') === 'ground';
                             $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
                             $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
@@ -83,8 +98,8 @@ class OpenSkyController extends Controller
                                 $ac['r'] ?? 'Live',
                                 time(),
                                 time(),
-                                (float) $ac['lon'],
-                                (float) $ac['lat'],
+                                $lon,
+                                $lat,
                                 $altBaroMeters,
                                 $onGround,
                                 $speedMs,
@@ -111,7 +126,7 @@ class OpenSkyController extends Controller
             $payload = [
                 'time'   => time(),
                 'source' => $source,
-                'states' => array_slice($states, 0, 300),
+                'states' => array_slice($states, 0, 150), // Límite para no saturar el mapa
             ];
 
             if (!empty($states)) {
@@ -131,6 +146,7 @@ class OpenSkyController extends Controller
                 'debug'  => $e->getMessage()
             ], 200);
         }
+    
     }
 
     public function fetchLiveData(Request $request)
