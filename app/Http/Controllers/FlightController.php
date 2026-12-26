@@ -147,71 +147,80 @@ class FlightController extends Controller
     // =========================================================================
     public function getAllFlights()
     {
-        $cacheKey = 'global_hubs_flights_v1';
+        $cacheKey = 'global_hubs_flights_v2';
 
         if (Cache::has($cacheKey)) {
             return response()->json(Cache::get($cacheKey), 200);
         }
 
-        // Escaneamos 4 grandes hubs mundiales en paralelo (Europa, UK/Francia, EE.UU., Oriente Medio)
-        $hubs = [
-            ['lat' => 40.4, 'lon' => -3.7],   // Madrid / España
-            ['lat' => 50.1, 'lon' => 4.4],    // Londres / París / Frankfurt / Ámsterdam
-            ['lat' => 40.7, 'lon' => -74.0],  // Nueva York (Delta, American)
-            ['lat' => 25.2, 'lon' => 55.3],   // Dubái / Doha (Emirates, Qatar)
+        // 1 petición por proveedor en paralelo (evita rate-limit 429)
+        $targets = [
+            'europe_west' => 'https://api.adsb.lol/v2/point/40.4/-3.7/250',        // España / Iberia / Vueling / Ryanair
+            'europe_cent' => 'https://opendata.adsb.fi/api/v2/lat/50.1/lon/4.4/dist/250', // Londres / París / Frankfurt / KLM
+            'us_east'     => 'https://api.airplanes.live/v2/point/40.7/-74.0/250', // Nueva York (Delta / American)
         ];
 
-        $responses = Http::pool(fn ($pool) => array_map(
-            fn ($hub) => $pool->withHeaders([
-                'User-Agent' => 'VorkutaFlightRadar/1.0',
-                'Accept'     => 'application/json',
-            ])->timeout(5)->get("https://api.adsb.lol/v2/point/{$hub['lat']}/{$hub['lon']}/250"),
-            $hubs
-        ));
+        $responses = Http::pool(fn ($pool) => [
+            $pool->as('europe_west')->withHeaders(['User-Agent' => 'VorkutaFlightRadar/1.0', 'Accept' => 'application/json'])->timeout(6)->get($targets['europe_west']),
+            $pool->as('europe_cent')->withHeaders(['User-Agent' => 'VorkutaFlightRadar/1.0', 'Accept' => 'application/json'])->timeout(6)->get($targets['europe_cent']),
+            $pool->as('us_east')->withHeaders(['User-Agent' => 'VorkutaFlightRadar/1.0', 'Accept' => 'application/json'])->timeout(6)->get($targets['us_east']),
+        ]);
 
         $seen = [];
         $states = [];
+        $debug = [];
 
-        foreach ($responses as $res) {
-            if ($res instanceof \Illuminate\Http\Client\Response && $res->successful()) {
-                $list = $res->json('ac') ?? [];
-                foreach ($list as $ac) {
-                    $hex = strtolower(trim($ac['hex'] ?? ''));
-                    if (!$hex || isset($seen[$hex]) || !isset($ac['lat'], $ac['lon'])) continue;
-                    $seen[$hex] = true;
+        foreach ($responses as $key => $res) {
+            if ($res instanceof \Illuminate\Http\Client\Response) {
+                $debug[$key] = $res->status();
+                if ($res->successful()) {
+                    $list = $res->json('ac') ?? $res->json('aircraft') ?? [];
+                    foreach ($list as $ac) {
+                        $hex = strtolower(trim($ac['hex'] ?? ''));
+                        if (!$hex || isset($seen[$hex]) || !isset($ac['lat'], $ac['lon'])) continue;
+                        $seen[$hex] = true;
 
-                    $onGround = ($ac['alt_baro'] ?? '') === 'ground';
-                    $altBaro = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
-                    $altGeom = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaro;
-                    $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                        $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                        $altBaro = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                        $altGeom = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaro;
+                        $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
 
-                    $states[] = [
-                        $hex,
-                        trim($ac['flight'] ?? ''),
-                        $ac['r'] ?? 'Live',
-                        time(),
-                        time(),
-                        (float) $ac['lon'],
-                        (float) $ac['lat'],
-                        $altBaro,
-                        $onGround,
-                        $speedMs,
-                        (float) ($ac['track'] ?? 0),
-                        0,
-                        null,
-                        $altGeom,
-                        $ac['squawk'] ?? null,
-                        false,
-                        0
-                    ];
+                        $states[] = [
+                            $hex,
+                            trim($ac['flight'] ?? ''),
+                            $ac['r'] ?? 'Live',
+                            time(),
+                            time(),
+                            (float) $ac['lon'],
+                            (float) $ac['lat'],
+                            $altBaro,
+                            $onGround,
+                            $speedMs,
+                            (float) ($ac['track'] ?? 0),
+                            0,
+                            null,
+                            $altGeom,
+                            $ac['squawk'] ?? null,
+                            false,
+                            0
+                        ];
+                    }
                 }
+            } else {
+                $debug[$key] = 'connection_error';
             }
         }
 
-        $payload = ['time' => time(), 'states' => $states];
+        $payload = [
+            'time'   => time(),
+            'count'  => count($states),
+            'states' => $states,
+        ];
 
         if (!empty($states)) {
             Cache::put($cacheKey, $payload, 20);
+        } else {
+            $payload['debug'] = $debug;
         }
 
         $this->logAction('airlines_monitor', "Escaneo global: " . count($states) . " aviones");
