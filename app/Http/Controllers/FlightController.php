@@ -147,34 +147,81 @@ class FlightController extends Controller
     // =========================================================================
     public function getAllFlights()
     {
-        $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-        $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
+        $cacheKey = 'global_hubs_flights_v1';
 
-        $client = Http::timeout(10);
-        if (!empty($username) && !empty($password)) {
-            $client = $client->withBasicAuth($username, $password);
+        if (Cache::has($cacheKey)) {
+            return response()->json(Cache::get($cacheKey), 200);
         }
 
-        $r = $client->get('https://opensky-network.org/api/states/all');
-        $this->logAction('map_load', "Carga inicial mapa");
-        return response()->json($r->json() ?? ['states' => []]);
+        // Escaneamos 4 grandes hubs mundiales en paralelo (Europa, UK/Francia, EE.UU., Oriente Medio)
+        $hubs = [
+            ['lat' => 40.4, 'lon' => -3.7],   // Madrid / España
+            ['lat' => 50.1, 'lon' => 4.4],    // Londres / París / Frankfurt / Ámsterdam
+            ['lat' => 40.7, 'lon' => -74.0],  // Nueva York (Delta, American)
+            ['lat' => 25.2, 'lon' => 55.3],   // Dubái / Doha (Emirates, Qatar)
+        ];
+
+        $responses = Http::pool(fn ($pool) => array_map(
+            fn ($hub) => $pool->withHeaders([
+                'User-Agent' => 'VorkutaFlightRadar/1.0',
+                'Accept'     => 'application/json',
+            ])->timeout(5)->get("https://api.adsb.lol/v2/point/{$hub['lat']}/{$hub['lon']}/250"),
+            $hubs
+        ));
+
+        $seen = [];
+        $states = [];
+
+        foreach ($responses as $res) {
+            if ($res instanceof \Illuminate\Http\Client\Response && $res->successful()) {
+                $list = $res->json('ac') ?? [];
+                foreach ($list as $ac) {
+                    $hex = strtolower(trim($ac['hex'] ?? ''));
+                    if (!$hex || isset($seen[$hex]) || !isset($ac['lat'], $ac['lon'])) continue;
+                    $seen[$hex] = true;
+
+                    $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                    $altBaro = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                    $altGeom = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaro;
+                    $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+
+                    $states[] = [
+                        $hex,
+                        trim($ac['flight'] ?? ''),
+                        $ac['r'] ?? 'Live',
+                        time(),
+                        time(),
+                        (float) $ac['lon'],
+                        (float) $ac['lat'],
+                        $altBaro,
+                        $onGround,
+                        $speedMs,
+                        (float) ($ac['track'] ?? 0),
+                        0,
+                        null,
+                        $altGeom,
+                        $ac['squawk'] ?? null,
+                        false,
+                        0
+                    ];
+                }
+            }
+        }
+
+        $payload = ['time' => time(), 'states' => $states];
+
+        if (!empty($states)) {
+            Cache::put($cacheKey, $payload, 20);
+        }
+
+        $this->logAction('airlines_monitor', "Escaneo global: " . count($states) . " aviones");
+        return response()->json($payload, 200);
     }
 
-    public function getFlightsByArea(Request $r)
+    public function getFlightsByArea(Request $request)
     {
-        $r->validate(['lamin' => 'required', 'lomin' => 'required', 'lamax' => 'required', 'lomax' => 'required']);
-
-        $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-        $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
-
-        $client = Http::timeout(10);
-        if (!empty($username) && !empty($password)) {
-            $client = $client->withBasicAuth($username, $password);
-        }
-
-        $resp = $client->get('https://opensky-network.org/api/states/all', $r->all());
-        $this->logAction('map_move', "Exploró zona");
-        return response()->json($resp->json() ?? ['states' => []]);
+        // Reutilizamos directamente el motor multi-proveedor optimizado de OpenSkyController
+        return app(\App\Http\Controllers\OpenSkyController::class)->getStatesAll($request);
     }
 
     public function getNearbyFlights(Request $request)
