@@ -36,7 +36,28 @@ Route::prefix('v1')->group(function () {
     // Login / Register (Firebase ID Token → Sanctum)
     Route::post('/login', [AuthController::class, 'login'])->name('login');
     Route::post('/register', [AuthController::class, 'register']);
+Route::middleware('auth:sanctum')->group(function () {
+    Route::get('/auth/me', function (\Illuminate\Http\Request $request) {
+        return response()->json($request->user());
+    });
 
+    Route::put('/auth/profile', function (\Illuminate\Http\Request $request) {$request->validate([
+            'photo_url' => 'nullable|url|max:255',
+            'name'      => 'sometimes|string|max:255',
+        ]);
+
+        $user =$request->user();
+        if ($request->has('photo_url')) {
+            $user->photo_url =$request->input('photo_url');
+        }
+        if ($request->filled('name')) {
+            $user->name =$request->input('name');
+        }
+        $user->save();
+
+        return response()->json($user);
+    });
+});
     // Rutas de HexDB optimizadas
     Route::prefix('hexdb')->group(function () {
 
