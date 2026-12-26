@@ -177,8 +177,112 @@ class FlightController extends Controller
         return response()->json($resp->json() ?? ['states' => []]);
     }
 
-    public function getNearbyFlights(Request $r)
+    public function getNearbyFlights(Request $request)
     {
-        return response()->json(['msg' => 'ok']);
+        $lat = (float) $request->input('lat');
+        $lon = (float) $request->input('lon');
+        $radiusKm = (float) $request->input('radius', 100);
+
+        if (!$lat && !$lon) {
+            return response()->json(['nearby_flights' => [], 'error' => 'Coordenadas inválidas'], 400);
+        }
+
+        // Convertimos km a millas náuticas (máx 250 NM que es el límite de las APIs)
+        $radiusNm = (int) max(10, min(250, ceil($radiusKm / 1.852)));
+        $gridLat = round($lat, 2);
+        $gridLon = round($lon, 2);
+        $cacheKey = "nearby_{$gridLat}_{$gridLon}_{$radiusNm}";
+
+        if (Cache::has($cacheKey)) {
+            return response()->json(Cache::get($cacheKey), 200);
+        }
+
+        $providers = [
+            'adsb.lol'       => "https://api.adsb.lol/v2/point/{$lat}/{$lon}/{$radiusNm}",
+            'airplanes.live' => "https://api.airplanes.live/v2/point/{$lat}/{$lon}/{$radiusNm}",
+            'adsb.fi'        => "https://opendata.adsb.fi/api/v2/lat/{$lat}/lon/{$lon}/dist/{$radiusNm}",
+        ];
+
+        $nearbyFlights = [];
+        $source = 'none';
+
+        foreach ($providers as $name => $url) {
+            try {
+                $response = Http::withHeaders([
+                    'User-Agent' => 'VorkutaFlightRadar/1.0',
+                    'Accept'     => 'application/json',
+                ])->timeout(5)->get($url);
+
+                if ($response->successful()) {
+                    $list = $response->json('ac') ?? $response->json('aircraft') ?? [];
+
+                    foreach ($list as $ac) {
+                        if (empty($ac['hex']) || !isset($ac['lat'], $ac['lon'])) continue;
+
+                        $acLat = (float) $ac['lat'];
+                        $acLon = (float) $ac['lon'];
+
+                        // Fórmula de Haversine para distancia exacta en km
+                        $earthRadius = 6371;
+                        $dLat = deg2rad($acLat - $lat);
+                        $dLon = deg2rad($acLon - $lon);
+                        $a = sin($dLat / 2) * sin($dLat / 2) +
+                             cos(deg2rad($lat)) * cos(deg2rad($acLat)) *
+                             sin($dLon / 2) * sin($dLon / 2);
+                        $distKm = $earthRadius * 2 * atan2(sqrt($a), sqrt(1 - $a));
+
+                        if ($distKm > $radiusKm) continue;
+
+                        $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                        $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                        $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
+                        $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                        $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
+
+                        $nearbyFlights[] = [
+                            strtolower(trim($ac['hex'])),
+                            trim($ac['flight'] ?? ''),
+                            $ac['r'] ?? 'Live',
+                            time(),
+                            time(),
+                            $acLon,
+                            $acLat,
+                            $altBaroMeters,
+                            $onGround,
+                            $speedMs,
+                            (float) ($ac['track'] ?? 0),
+                            $vRateMs,
+                            null,
+                            $altGeomMeters,
+                            $ac['squawk'] ?? null,
+                            false,
+                            0,
+                            round($distKm, 1) // Último elemento: distancia en km
+                        ];
+                    }
+
+                    if (!empty($nearbyFlights)) {
+                        $source = $name;
+                        break;
+                    }
+                }
+            } catch (\Throwable $e) {}
+        }
+
+        // Ordenar del avión más cercano al más lejano
+        usort($nearbyFlights, fn($a, $b) => end($a) <=> end($b));
+
+        $payload = [
+            'source' => $source,
+            'count' => count($nearbyFlights),
+            'nearby_flights' => array_slice($nearbyFlights, 0, 150),
+        ];
+
+        if (!empty($nearbyFlights)) {
+            Cache::put($cacheKey, $payload, 10);
+        }
+
+        $this->logAction('nearby_scan', "Escaneo {$radiusKm}km ({$payload['count']} aviones)");
+        return response()->json($payload, 200);
     }
 }
