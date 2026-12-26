@@ -25,7 +25,7 @@ class OpenSkyController extends Controller
         }
     }
 
-   public function getStatesAll(Request $request)
+    public function getStatesAll(Request $request)
     {
         try {
             $lamin = (float) $request->input('lamin', 36.0);
@@ -33,14 +33,11 @@ class OpenSkyController extends Controller
             $lomin = (float) $request->input('lomin', -9.0);
             $lomax = (float) $request->input('lomax', 3.0);
 
-            $params = [
-                'lamin' => round($lamin, 2),
-                'lamax' => round($lamax, 2),
-                'lomin' => round($lomin, 2),
-                'lomax' => round($lomax, 2),
-            ];
+            $centerLat = round(($lamin + $lamax) / 2, 2);
+            $centerLon = round(($lomin + $lomax) / 2, 2);
+            $radiusNm  = 250;
 
-            $cacheKey = 'flights_live_' . md5(json_encode($params));
+            $cacheKey = "flights_live_{$centerLat}_{$centerLon}";
 
             if (Cache::has($cacheKey)) {
                 return response()->json(Cache::get($cacheKey), 200);
@@ -48,88 +45,66 @@ class OpenSkyController extends Controller
 
             $states = [];
             $source = 'none';
+            $debug  = [];
 
-            // =========================================================
-            // 1. FUENTE PRINCIPAL: OpenSky Network
-            // =========================================================
-            try {
-                $username = config('services.opensky.username') ?? env('OPENSKY_USERNAME');
-                $password = config('services.opensky.password') ?? env('OPENSKY_PASSWORD');
+            // Proveedores ADS-B reales (mismo formato JSON)
+            $providers = [
+                'adsb.lol'       => "https://api.adsb.lol/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}",
+                'airplanes.live' => "https://api.airplanes.live/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}",
+                'adsb.fi'        => "https://opendata.adsb.fi/api/v2/lat/{$centerLat}/lon/{$centerLon}/dist/{$radiusNm}",
+            ];
 
-                $client = Http::timeout(4); // Timeout corto para no hacer esperar al usuario si bloquea
-                if (!empty($username) && !empty($password)) {
-                    $client = $client->withBasicAuth($username, $password);
-                }
+            foreach ($providers as $name => $url) {
+                try {
+                    $response = Http::withHeaders([
+                        'User-Agent' => 'VorkutaFlightRadar/1.0 (https://backend-vorkuta.onrender.com)',
+                        'Accept'     => 'application/json',
+                    ])->timeout(6)->get($url);
 
-                $response = $client->get('https://opensky-network.org/api/states/all', $params);
+                    $debug[$name] = $response->status();
 
-                if ($response->successful()) {
-                    $data = $response->json();
-                    if (!empty($data['states']) && is_array($data['states'])) {
-                        $states = collect($data['states'])
-                            ->filter(fn ($f) => !empty($f[0]) && isset($f[5], $f[6]) && $f[5] !== null && $f[6] !== null)
-                            ->take(300)
-                            ->values()
-                            ->all();
+                    if ($response->successful()) {
+                        $aircraftList = $response->json('ac') ?? $response->json('aircraft') ?? [];
+
+                        foreach ($aircraftList as $ac) {
+                            if (empty($ac['hex']) || !isset($ac['lat'], $ac['lon'])) {
+                                continue;
+                            }
+
+                            $onGround = ($ac['alt_baro'] ?? '') === 'ground';
+                            $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
+                            $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
+                            $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
+                            $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
+
+                            $states[] = [
+                                strtolower(trim($ac['hex'])),
+                                trim($ac['flight'] ?? ''),
+                                $ac['r'] ?? 'Live',
+                                time(),
+                                time(),
+                                (float) $ac['lon'],
+                                (float) $ac['lat'],
+                                $altBaroMeters,
+                                $onGround,
+                                $speedMs,
+                                (float) ($ac['track'] ?? 0),
+                                $vRateMs,
+                                null,
+                                $altGeomMeters,
+                                $ac['squawk'] ?? null,
+                                false,
+                                0
+                            ];
+                        }
 
                         if (!empty($states)) {
-                            $source = 'opensky';
+                            $source = $name;
+                            break;
                         }
                     }
-                }
-            } catch (\Throwable $e) {
-                Log::warning("OpenSky fallback triggered: " . $e->getMessage());
-            }
-
-            // =========================================================
-            // 2. FALLBACK REAL: Airplanes.live (ADS-B en tiempo real)
-            // =========================================================
-            if (empty($states)) {
-                $centerLat = round(($lamin + $lamax) / 2, 2);
-                $centerLon = round(($lomin + $lomax) / 2, 2);
-                $radiusNm  = 250;
-
-                $fallbackResponse = Http::timeout(8)
-                    ->get("https://api.airplanes.live/v2/point/{$centerLat}/{$centerLon}/{$radiusNm}");
-
-                if ($fallbackResponse->successful()) {
-                    $aircraftList = $fallbackResponse->json('ac', []);
-
-                    foreach ($aircraftList as $ac) {
-                        if (empty($ac['hex']) || !isset($ac['lat'], $ac['lon'])) {
-                            continue;
-                        }
-
-                        $onGround = ($ac['alt_baro'] ?? '') === 'ground';
-                        $altBaroMeters = is_numeric($ac['alt_baro'] ?? null) ? round($ac['alt_baro'] * 0.3048) : 0;
-                        $altGeomMeters = is_numeric($ac['alt_geom'] ?? null) ? round($ac['alt_geom'] * 0.3048) : $altBaroMeters;
-                        $speedMs = isset($ac['gs']) ? round($ac['gs'] * 0.514444, 2) : 0;
-                        $vRateMs = isset($ac['baro_rate']) ? round($ac['baro_rate'] * 0.00508, 2) : 0;
-
-                        $states[] = [
-                            strtolower(trim($ac['hex'])),
-                            trim($ac['flight'] ?? ''),
-                            $ac['r'] ?? 'Live',
-                            time(),
-                            time(),
-                            (float) $ac['lon'],
-                            (float) $ac['lat'],
-                            $altBaroMeters,
-                            $onGround,
-                            $speedMs,
-                            (float) ($ac['track'] ?? 0),
-                            $vRateMs,
-                            null,
-                            $altGeomMeters,
-                            $ac['squawk'] ?? null,
-                            false,
-                            0
-                        ];
-                    }
-
-                    if (!empty($states)) {
-                        $source = 'airplanes.live';
-                    }
+                } catch (\Throwable $e) {
+                    $debug[$name] = $e->getMessage();
                 }
             }
 
@@ -141,6 +116,8 @@ class OpenSkyController extends Controller
 
             if (!empty($states)) {
                 Cache::put($cacheKey, $payload, 10);
+            } else {
+                $payload['debug'] = $debug;
             }
 
             return response()->json($payload, 200);
@@ -150,7 +127,8 @@ class OpenSkyController extends Controller
             return response()->json([
                 'time'   => time(),
                 'source' => 'error',
-                'states' => []
+                'states' => [],
+                'debug'  => $e->getMessage()
             ], 200);
         }
     }
