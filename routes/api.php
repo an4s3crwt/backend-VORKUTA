@@ -37,99 +37,99 @@ Route::prefix('v1')->group(function () {
     Route::post('/login', [AuthController::class, 'login'])->name('login');
     Route::post('/register', [AuthController::class, 'register']);
 
+    // Rutas de HexDB optimizadas
+    Route::prefix('hexdb')->group(function () {
 
-    // Rutas de HexDB optimizadas en routes/api.php
+        // 1. Datos del avión con caché de 7 días
+        Route::get('/aircraft/{hex}', function ($hex) {
+            $hex = strtolower(trim($hex));
 
-Route::prefix('hexdb')->group(function () {
+            return Cache::remember("aircraft_{$hex}", 60 * 60 * 24 * 7, function () use ($hex) {
+                try {
+                    $response = Http::timeout(3)->get("https://hexdb.io/api/v1/aircraft/{$hex}");
+                    if ($response->successful() && !empty($response->json())) {
+                        return $response->json();
+                    }
+                } catch (\Throwable $e) {}
 
-    // 1. Datos del avión con caché de 7 días (evita volver a consultar HexDB si ya se buscó)
-    Route::get('/aircraft/{hex}', function ($hex) {
-        $hex = strtolower(trim($hex));
+                return [
+                    'ICAO' => strtoupper($hex),
+                    'Registration' => 'N/A',
+                    'RegisteredOwners' => 'Commercial / Private',
+                    'Manufacturer' => 'Airliner',
+                    'Model' => '',
+                    'Type' => ''
+                ];
+            });
+        });
 
-        return Cache::remember("aircraft_{$hex}", 60 * 24 * 7, function () use ($hex) {
-            try {
-                $response = Http::timeout(3)->get("https://hexdb.io/api/v1/aircraft/{$hex}");
-                if ($response->successful() && !empty($response->json())) {
-                    return $response->json();
-                }
-            } catch (\Throwable $e) {}
+        // 2. Ruta con caché de 24 horas
+        Route::get('/route/{callsign}', function ($callsign) {
+            $callsign = strtoupper(trim($callsign));
 
-            return [
-                'ICAO' => strtoupper($hex),
-                'Registration' => 'N/A',
-                'RegisteredOwners' => 'Commercial / Private',
-                'Manufacturer' => 'Airliner',
-                'Model' => '',
-                'Type' => ''
-            ];
+            return Cache::remember("route_{$callsign}", 60 * 60 * 24, function () use ($callsign) {
+                try {
+                    $response = Http::timeout(3)->get("https://hexdb.io/callsign-route-iata", [
+                        'callsign' => $callsign
+                    ]);
+                    $route = trim($response->body());
+                    if ($response->successful() && !empty($route) && str_contains($route, '-') && !str_contains($route, 'Unknown')) {
+                        return $route;
+                    }
+                } catch (\Throwable $e) {}
+
+                return null;
+            });
+        });
+
+        // 3. Aeropuerto con caché de 30 días
+        Route::get('/airport/{iata}', function ($iata) {
+            $iata = strtoupper(trim($iata));
+
+            return Cache::remember("airport_{$iata}", 60 * 60 * 24 * 30, function () use ($iata) {
+                try {
+                    $response = Http::timeout(3)->get("https://hexdb.io/api/v1/airport/iata/{$iata}");
+                    if ($response->successful()) {
+                        return $response->json();
+                    }
+                } catch (\Throwable $e) {}
+
+                return ['error' => 'Airport not found'];
+            });
+        });
+
+        // 4. Imagen del avión (proxy para evitar CORS) con caché de 7 días
+        Route::get('/image/{hex}', function ($hex) {
+            $hex = strtolower(trim($hex));
+
+            $imageData = Cache::remember("aircraft_img_{$hex}", 60 * 60 * 24 * 7, function () use ($hex) {
+                try {
+                    $response = Http::timeout(5)->get("https://hexdb.io/hex-image-thumb", [
+                        'hex' => $hex
+                    ]);
+
+                    if ($response->successful() && str_starts_with($response->header('Content-Type', ''), 'image/')) {
+                        return [
+                            'body' => base64_encode($response->body()),
+                            'type' => $response->header('Content-Type'),
+                        ];
+                    }
+                } catch (\Throwable $e) {}
+
+                return null;
+            });
+
+            if (!$imageData) {
+                return response('', 404);
+            }
+
+            return response(base64_decode($imageData['body']), 200)
+                ->header('Content-Type', $imageData['type'])
+                ->header('Access-Control-Allow-Origin', '*')
+                ->header('Cache-Control', 'public, max-age=604800');
         });
     });
 
-    // 2. Ruta con caché de 24 horas
-    Route::get('/route/{callsign}', function ($callsign) {
-        $callsign = strtoupper(trim($callsign));
-
-        return Cache::remember("route_{$callsign}", 60 * 24, function () use ($callsign) {
-            try {
-                $response = Http::timeout(3)->get("https://hexdb.io/callsign-route-iata", [
-                    'callsign' => $callsign
-                ]);
-                $route = trim($response->body());
-                if ($response->successful() && !empty($route) && str_contains($route, '-') && !str_contains($route, 'Unknown')) {
-                    return $route;
-                }
-            } catch (\Throwable $e) {}
-
-            return null;
-        });
-    });
-
-    // 3. Aeropuerto con caché de 30 días
-    Route::get('/airport/{iata}', function ($iata) {
-        $iata = strtoupper(trim($iata));
-
-        return Cache::remember("airport_{$iata}", 60 * 24 * 30, function () use ($iata) {
-            try {
-                $response = Http::timeout(3)->get("https://hexdb.io/api/v1/airport/iata/{$iata}");
-                if ($response->successful()) {
-                    return $response->json();
-                }
-            } catch (\Throwable $e) {}
-
-            return ['error' => 'Airport not found'];
-        });
-    });
-
-    // 4. Imagen del avión (proxy para evitar CORS) con caché de 7 días
-    Route::get('/image/{hex}', function ($hex) {
-        $hex = strtolower(trim($hex));
-
-        $imageData = Cache::remember("aircraft_img_{$hex}", 60 * 60 * 24 * 7, function () use ($hex) {
-            try {
-                $response = Http::timeout(5)->get("https://hexdb.io/hex-image-thumb", [
-                    'hex' => $hex
-                ]);
-
-                if ($response->successful() && str_starts_with($response->header('Content-Type', ''), 'image/')) {
-                    return [
-                        'body' => base64_encode($response->body()),
-                        'type' => $response->header('Content-Type'),
-                    ];
-                }
-            } catch (\Throwable $e) {}
-
-            return null;
-        });
-
-        if (!$imageData) {
-            return response('', 404);
-        }
-
-        return response(base64_decode($imageData['body']), 200)
-            ->header('Content-Type', $imageData['type'])
-            ->header('Access-Control-Allow-Origin', '*')
-            ->header('Cache-Control', 'public, max-age=604800');
-    });
     // =========================================================================
     // 2. RUTAS PROTEGIDAS (USUARIO LOGUEADO)
     // =========================================================================
@@ -185,5 +185,4 @@ Route::prefix('hexdb')->group(function () {
         Route::get('/admin/system/memory-usage', [SystemMetricsController::class, 'memoryUsage']);
         Route::post('/admin/system/{action}', [AdminDashboardController::class, 'runSystemAction']);
     });
-});
 });
